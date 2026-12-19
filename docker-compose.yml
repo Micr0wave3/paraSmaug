@@ -1,0 +1,14 @@
+services:
+  parts:
+    build: .
+    container_name: parts-inventory
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data          # parts.db lives here - back this folder up
+    environment:
+      - PARTS_TOKEN=          # optional access key, e.g. PARTS_TOKEN=some-long-secret
+      # For https (enables the live camera on phones), put cert.pem + key.pem in ./data and uncomment:
+      # - PARTS_CERT=/data/cert.pem
+      # - PARTS_KEY=/data/key.pem
