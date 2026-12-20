@@ -2,7 +2,7 @@
 
 paraSmaug is a self-hosted inventory for electronic components bought from LCSC.
 
-You scan the QR code on an LCSC bag with your phone (or later with a dedicated camera device). The server then looks up the part on LCSC and saves:
+You scan the QR code on an LCSC bag with your phone. The server then looks up the part on LCSC and saves:
 
 | Field | Example |
 |---|---|
@@ -46,7 +46,7 @@ The server listens on two ports:
 | Port | Use |
 |---|---|
 | **8443** | `https://<server-ip>:8443`. Use this on the phone; it gives the **live camera** (see [HTTPS](#https--live-camera)) |
-| 8000 | `http://<server-ip>:8000`. Plain http, for scanner devices and the API. Phones get photo mode here |
+| 8000 | `http://<server-ip>:8000`. Plain http. Phones get photo mode here |
 
 The startup log prints the exact https address. On the phone, use the browser's "Add to Home screen" to get an app icon.
 
@@ -61,7 +61,7 @@ To back up, copy the `data/` folder. It holds `parts.db` and the `tls/` certific
 | `PARTS_HTTPS` | `auto` | `auto`: create certificates with openssl. `off`: http only |
 | `PARTS_HOSTNAMES` | *(empty)* | Extra names or IPs for the certificate, comma-separated. The LAN IP and hostname are detected automatically |
 | `PARTS_DATA` | `./data` | Folder for `parts.db` and `tls/` |
-| `PARTS_TOKEN` | *(empty)* | Access key. When set, the phone asks for it once, and devices must send it |
+| `PARTS_TOKEN` | *(empty)* | Access key. When set, the phone asks for it once, and API calls must send it |
 | `PARTS_CERT`, `PARTS_KEY` | *(empty)* | Use your own certificate instead of the generated one |
 
 ## Scanning with the phone
@@ -103,40 +103,9 @@ Things to know:
 - `ca.key` can issue certificates that your phone trusts, so keep the `data/` folder private.
 - Already have a reverse proxy with a real certificate (Caddy, Nginx Proxy Manager, Traefik …)? Point it at port 8000 and set `PARTS_HTTPS=off`.
 
-## API (for the scanner device)
+## API
 
-Your future camera device only has to read the QR code and send the raw text:
-
-```sh
-curl -X POST http://<server-ip>:8000/api/scan \
-  -H "Content-Type: application/json" \
-  -d '{"code": "{pbn:PICK2104150042,on:SO2104150031,pc:C25804,pm:0603WAF1002T5E,qty:100,mc:,cc:1}"}'
-```
-
-The body can also be just the raw scanned text, sent without JSON. The responses are:
-
-- `200 {"ok":true,"status":"added","added":100,"part":{...}}` when the part was added.
-- `409 {"status":"duplicate",...}` when this exact bag was already scanned. Send `"force": true` to add it anyway.
-- `422` when the scanned text has no LCSC part number in it.
-
-Optional fields: `"qty"` overrides the bag quantity, and `"location"` sets a storage location. If `PARTS_TOKEN` is set, send it in an `X-Token: <key>` header.
-
-Here is a minimal Raspberry Pi example (`pip install opencv-python requests`):
-
-```python
-import cv2, requests, time
-cam, qr, last = cv2.VideoCapture(0), cv2.QRCodeDetector(), None
-while True:
-    ok, frame = cam.read()
-    text, *_ = qr.detectAndDecode(frame) if ok else ("",)
-    if text and text != last:
-        r = requests.post("http://<server-ip>:8000/api/scan", json={"code": text})
-        print(r.status_code, r.json().get("part", {}).get("value"), r.json().get("error", ""))
-        last = text
-    time.sleep(0.05)
-```
-
-Other endpoints:
+The web app uses these endpoints, and you can also call them yourself. If `PARTS_TOKEN` is set, send it in an `X-Token: <key>` header.
 
 | Method | Path | Purpose |
 |---|---|---|
