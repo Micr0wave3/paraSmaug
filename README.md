@@ -41,18 +41,28 @@ docker compose up -d --build
 python3 server.py
 ```
 
-Then open `http://<server-ip>:8000` on your phone. In the browser menu, choose "Add to Home screen" to get an app icon.
+The server listens on two ports:
 
-To back up, copy `data/parts.db`. To move the inventory to a new server, copy that file over.
+| Port | Use |
+|---|---|
+| **8443** | `https://<server-ip>:8443`. Use this on the phone; it gives the **live camera** (see [HTTPS](#https--live-camera)) |
+| 8000 | `http://<server-ip>:8000`. Plain http, for scanner devices and the API. Phones get photo mode here |
+
+The startup log prints the exact https address. On the phone, use the browser's "Add to Home screen" to get an app icon.
+
+To back up, copy the `data/` folder. It holds `parts.db` and the `tls/` certificates. To move the inventory to a new server, copy that folder over.
 
 ### Settings (environment variables)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PARTS_PORT` | `8000` | Port |
-| `PARTS_DATA` | `./data` | Folder for `parts.db` |
+| `PARTS_PORT` | `8000` | http port |
+| `PARTS_HTTPS_PORT` | `8443` | https port |
+| `PARTS_HTTPS` | `auto` | `auto`: create certificates with openssl. `off`: http only |
+| `PARTS_HOSTNAMES` | *(empty)* | Extra names or IPs for the certificate, comma-separated. The LAN IP and hostname are detected automatically |
+| `PARTS_DATA` | `./data` | Folder for `parts.db` and `tls/` |
 | `PARTS_TOKEN` | *(empty)* | Access key. When set, the phone asks for it once, and devices must send it |
-| `PARTS_CERT`, `PARTS_KEY` | *(empty)* | Certificate and key files. When set, the server uses **https** |
+| `PARTS_CERT`, `PARTS_KEY` | *(empty)* | Use your own certificate instead of the generated one |
 
 ## Scanning with the phone
 
@@ -67,20 +77,31 @@ How the app behaves:
 - **⋯ → Export CSV** downloads the whole list for a spreadsheet or BOM check.
 - For a bag with a damaged label, use **+ Add** and type the C-number.
 
-### Live camera vs photo mode
+## HTTPS & live camera
 
-Phone browsers only allow the live camera on **https** pages. Over plain `http://` on your LAN, Scan switches to **photo mode**: you take a picture of the QR code and the app reads it from the photo. It works fine, it just takes one more tap.
+Phone browsers only allow the live camera on **https** pages. Over plain `http://`, Scan falls back to **photo mode**: you take a picture of the QR code and the app reads it from the photo.
 
-To get the live camera, serve over https in one of two ways:
+paraSmaug sets up https by itself. On first start it uses `openssl` to create:
 
-- **Self-signed certificate.** The phone shows a warning once, which you accept:
-  ```sh
-  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-    -keyout data/key.pem -out data/cert.pem -subj "/CN=parts.local" \
-    -addext "subjectAltName=IP:192.168.1.50"   # your server's IP
-  ```
-  Then set `PARTS_CERT=/data/cert.pem` and `PARTS_KEY=/data/key.pem`. In docker-compose.yml those lines are already there, commented out.
-- **Your existing reverse proxy** (Caddy, Nginx Proxy Manager, Traefik …). Point it at port 8000.
+- `data/tls/ca.crt` + `ca.key`: a small **certificate authority** that exists only on your server. It's valid for 10 years.
+- `data/tls/server.crt` + `server.key`: the https certificate for the server's LAN IP, hostname and `localhost`, signed by that CA. It's renewed automatically when it gets within 30 days of expiry or when the server's IP changes. The CA stays the same, so phones keep trusting it.
+
+**One-time setup per phone:**
+
+1. Open `http://<server-ip>:8000/https.html`. You can also get there from the app through **⋯ → Live camera / https setup**, or the **Switch to live camera** button in Scan.
+2. Download the certificate and install it. The page shows the Android or iPhone steps:
+   - **Android:** Settings → search "CA certificate" → Install anyway → pick `paraSmaug-ca.crt`. Use Chrome, because Firefox ignores certificates installed this way.
+   - **iPhone:** download it in Safari → Settings → Profile Downloaded → Install. Then Settings → General → About → **Certificate Trust Settings** → turn on *paraSmaug local CA*.
+3. Open `https://<server-ip>:8443` and add it to your home screen.
+
+If you don't want to install the certificate, open the https address and accept the browser warning (**Advanced → Proceed**). The camera works either way.
+
+Things to know:
+- **Docker:** `docker-compose.yml` uses `network_mode: host` so the server can see its real LAN IP. On Docker Desktop (Windows/Mac), use the commented `ports:` lines instead and set `PARTS_HOSTNAMES=<server-ip>`.
+- **Plain Python:** `openssl` must be installed (`sudo apt install openssl`). Without it, only http runs.
+- If you reach the server by another name, for example `nas.lan` or a Tailscale IP, add it to `PARTS_HOSTNAMES` and restart. The certificate is reissued with that name.
+- `ca.key` can issue certificates that your phone trusts, so keep the `data/` folder private.
+- Already have a reverse proxy with a real certificate (Caddy, Nginx Proxy Manager, Traefik …)? Point it at port 8000 and set `PARTS_HTTPS=off`.
 
 ## API (for the scanner device)
 

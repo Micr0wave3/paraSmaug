@@ -1,6 +1,7 @@
 """Tests: python -m unittest test_server  (set OFFLINE=1 to skip LCSC network tests)"""
 import json
 import os
+import ssl
 import tempfile
 import threading
 import unittest
@@ -44,7 +45,7 @@ class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         server.init_db()
-        cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.srv = server.Server(("127.0.0.1", 0), server.Handler)
         cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
@@ -108,6 +109,46 @@ class ApiTests(unittest.TestCase):
         self.assertIn(b"Parts Inventory", b)
         s, b = self.call("GET", "/../server.py")
         self.assertEqual(s, 404)
+
+
+@unittest.skipUnless(server.shutil.which("openssl"), "openssl not installed")
+class HttpsTests(unittest.TestCase):
+    def test_certs_and_https(self):
+        crt, key, ca = server.ensure_certs()
+        mtime = os.path.getmtime(crt)
+        self.assertEqual(server.ensure_certs()[0], crt)
+        self.assertEqual(os.path.getmtime(crt), mtime, "certificate must not be regenerated needlessly")
+
+        srv = server.make_https_server(0, crt, key)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        server.HTTPS_ON = True
+        try:
+            ctx = ssl.create_default_context(cafile=ca)   # trust only our CA, check hostname
+            for host in ("localhost", "127.0.0.1"):
+                url = f"https://{host}:{srv.server_address[1]}/api/info"
+                with urllib.request.urlopen(url, context=ctx, timeout=10) as r:
+                    self.assertTrue(json.loads(r.read())["ok"])
+            with self.assertRaises(urllib.error.URLError):   # an untrusted client must refuse
+                urllib.request.urlopen(f"https://localhost:{srv.server_address[1]}/",
+                                       context=ssl.create_default_context(), timeout=10)
+            # CA download for the phone
+            with urllib.request.urlopen(f"https://localhost:{srv.server_address[1]}/ca.crt",
+                                        context=ctx, timeout=10) as r:
+                self.assertIn(b"BEGIN CERTIFICATE", r.read())
+        finally:
+            srv.shutdown()
+
+        # new name -> certificate reissued by the same CA
+        os.environ["PARTS_HOSTNAMES"] = "nas.example.lan"
+        try:
+            server.ensure_certs()
+            out = server.subprocess.run(["openssl", "x509", "-noout", "-ext", "subjectAltName", "-in", crt],
+                                        capture_output=True, text=True).stdout
+            self.assertIn("nas.example.lan", out)
+            v = server.subprocess.run(["openssl", "verify", "-CAfile", ca, crt], capture_output=True, text=True)
+            self.assertIn("OK", v.stdout)
+        finally:
+            del os.environ["PARTS_HOSTNAMES"]
 
 
 if __name__ == "__main__":

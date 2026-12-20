@@ -5,19 +5,27 @@ LCSC parts inventory server.
 Standard library only: run with `python3 server.py`.
 
 Environment variables:
-  PARTS_PORT   port to listen on            (default 8000)
-  PARTS_DATA   folder for the database file  (default ./data)
-  PARTS_TOKEN  optional access key; when set, every /api call must send it
-               as header "X-Token" (or ?token=...)
-  PARTS_CERT / PARTS_KEY  optional TLS certificate + key files -> serves https
+  PARTS_PORT        http port                      (default 8000)
+  PARTS_HTTPS_PORT  https port                     (default 8443)
+  PARTS_HTTPS       "auto" = create own certificates with openssl (default), "off" = http only
+  PARTS_HOSTNAMES   extra names/IPs for the https certificate, comma separated
+                    (the server's LAN IP and hostname are detected automatically)
+  PARTS_DATA        folder for the database + certificates (default ./data)
+  PARTS_TOKEN       optional access key; when set, every /api call must send it
+                    as header "X-Token" (or ?token=...)
+  PARTS_CERT / PARTS_KEY  use your own certificate + key instead of the generated ones
 """
 import csv
 import io
+import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import sqlite3
 import ssl
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -29,6 +37,9 @@ STATIC = os.path.join(HERE, "static")
 DATA_DIR = os.environ.get("PARTS_DATA", os.path.join(HERE, "data"))
 DB_PATH = os.path.join(DATA_DIR, "parts.db")
 TOKEN = os.environ.get("PARTS_TOKEN", "").strip()
+TLS_DIR = os.path.join(DATA_DIR, "tls")
+HTTPS_PORT = int(os.environ.get("PARTS_HTTPS_PORT", "8443"))
+HTTPS_ON = False  # set in main()
 LCSC_URL = "https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={}"
 
 # --------------------------------------------------------------------------
@@ -207,6 +218,91 @@ def preview(raw):
 
 
 # --------------------------------------------------------------------------
+# HTTPS: own little certificate authority (CA) + server certificate
+# --------------------------------------------------------------------------
+CA_NAME = "paraSmaug local CA"
+
+
+def local_names():
+    """Names and IPs the phone may use to reach this server."""
+    names = {"localhost", "127.0.0.1"}
+    host = socket.gethostname()
+    if host:
+        names.update({host, host + ".local"})
+        try:
+            names.update(socket.gethostbyname_ex(host)[2])
+        except OSError:
+            pass
+    try:  # primary LAN address (no packet is actually sent)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("10.255.255.255", 1))
+            names.add(sk.getsockname()[0])
+    except OSError:
+        pass
+    names.update(n.strip() for n in os.environ.get("PARTS_HOSTNAMES", "").split(",") if n.strip())
+    return sorted(n for n in names if not n.startswith("127.") or n == "127.0.0.1")
+
+
+def _is_ip(name):
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def _openssl(*args):
+    subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+
+def ensure_certs():
+    """Create (once) a CA and (when names change or it nears expiry) a server cert.
+
+    Returns (cert, key, ca_cert) paths, or None when openssl is missing.
+    """
+    if not shutil.which("openssl"):
+        print("openssl not found: https disabled (install openssl, or set PARTS_CERT/PARTS_KEY)")
+        return None
+    os.makedirs(TLS_DIR, exist_ok=True)
+    ca_key, ca_crt = os.path.join(TLS_DIR, "ca.key"), os.path.join(TLS_DIR, "ca.crt")
+    key, crt = os.path.join(TLS_DIR, "server.key"), os.path.join(TLS_DIR, "server.crt")
+    names_file = os.path.join(TLS_DIR, "server.names")
+
+    if not (os.path.exists(ca_key) and os.path.exists(ca_crt)):
+        _openssl("req", "-x509", "-new", "-nodes", "-newkey", "rsa:2048", "-sha256", "-days", "3650",
+                 "-keyout", ca_key, "-out", ca_crt, "-subj", "/CN=" + CA_NAME + "/O=paraSmaug",
+                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                 "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        os.chmod(ca_key, 0o600)
+        print("Created new local certificate authority:", ca_crt)
+
+    names = local_names()
+    old = open(names_file).read().split() if os.path.exists(names_file) else []
+    fresh = os.path.exists(crt) and os.path.exists(key) and old == names and subprocess.run(
+        ["openssl", "x509", "-checkend", str(30 * 86400), "-noout", "-in", crt],
+        capture_output=True).returncode == 0
+    if not fresh:
+        csr, ext = os.path.join(TLS_DIR, "server.csr"), os.path.join(TLS_DIR, "server.ext")
+        cn = next((n for n in names if not _is_ip(n) and n != "localhost"), "paraSmaug")
+        san = ",".join(("IP:" if _is_ip(n) else "DNS:") + n for n in names)
+        with open(ext, "w") as f:
+            f.write(f"subjectAltName={san}\nbasicConstraints=CA:FALSE\n"
+                    "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
+        _openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-keyout", key, "-out", csr,
+                 "-subj", "/CN=" + cn)
+        # 825 days: the longest validity iPhones accept
+        _openssl("x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+                 "-out", crt, "-days", "825", "-sha256", "-extfile", ext)
+        os.chmod(key, 0o600)
+        for f in (csr, ext):
+            os.remove(f)
+        with open(names_file, "w") as f:
+            f.write("\n".join(names))
+        print("Created https certificate for:", ", ".join(names))
+    return crt, key, ca_crt
+
+
+# --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
 class ApiError(Exception):
@@ -222,8 +318,20 @@ def as_int(v, name):
         raise ApiError(400, f"'{name}' must be a whole number")
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # phones that don't trust the certificate yet, dropped connections: not worth a traceback
+        import sys
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "PartsInventory/1.0"
+    server_version = "paraSmaug/1.0"
+    timeout = 60  # also bounds a stalled TLS handshake
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args))
@@ -265,9 +373,16 @@ class Handler(BaseHTTPRequestHandler):
         path, query = url.path, urllib.parse.parse_qs(url.query)
         try:
             if path.startswith("/api/"):
-                if not self.authorized(query):
+                if path != "/api/info" and not self.authorized(query):
                     raise ApiError(401, "Missing or wrong access key")
                 return self.api(method, path, query)
+            if method == "GET" and path == "/ca.crt":
+                ca = os.path.join(TLS_DIR, "ca.crt")
+                if not os.path.isfile(ca):
+                    raise ApiError(404, "No local certificate authority (https is off or uses your own certificate)")
+                with open(ca, "rb") as f:
+                    return self.send(200, f.read(), "application/x-x509-ca-cert",
+                                     {"Content-Disposition": 'attachment; filename="paraSmaug-ca.crt"'})
             if method == "GET":
                 return self.static(path)
             raise ApiError(404, "Not found")
@@ -397,24 +512,47 @@ class Handler(BaseHTTPRequestHandler):
                              {"Content-Disposition": 'attachment; filename="parts.csv"'})
 
         if parts == ["info"] and method == "GET":
-            return self.send(200, {"ok": True, "token_required": bool(TOKEN)})
+            return self.send(200, {"ok": True, "token_required": bool(TOKEN),
+                                   "https_port": HTTPS_PORT if HTTPS_ON else None,
+                                   "has_ca": os.path.isfile(os.path.join(TLS_DIR, "ca.crt"))})
 
         raise ApiError(404, "Unknown API call")
 
 
+def make_https_server(port, cert, key):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    srv = Server(("0.0.0.0", port), Handler)
+    # handshake happens in the request thread, so one slow client can't block the others
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    return srv
+
+
 def main():
+    global HTTPS_ON
+    import sys
+    sys.stdout.reconfigure(line_buffering=True)  # log lines show up immediately (systemd, docker logs)
     init_db()
     port = int(os.environ.get("PARTS_PORT", "8000"))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    scheme = "http"
+    servers = [Server(("0.0.0.0", port), Handler)]
+    print(f"paraSmaug  http://0.0.0.0:{port}   (database: {DB_PATH})")
+
     cert, key = os.environ.get("PARTS_CERT"), os.environ.get("PARTS_KEY")
+    if not (cert and key) and os.environ.get("PARTS_HTTPS", "auto").lower() != "off":
+        made = ensure_certs()
+        if made:
+            cert, key = made[0], made[1]
     if cert and key:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(cert, key)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-        scheme = "https"
-    print(f"Parts inventory on {scheme}://0.0.0.0:{port}  (database: {DB_PATH})")
-    srv.serve_forever()
+        servers.append(make_https_server(HTTPS_PORT, cert, key))
+        HTTPS_ON = True
+        names = [n for n in local_names() if n not in ("localhost", "127.0.0.1")]
+        print(f"paraSmaug  https://0.0.0.0:{HTTPS_PORT}  -> on your phone open: " +
+              ", ".join(f"https://{n}:{HTTPS_PORT}" for n in names if _is_ip(n)))
+
+    for srv in servers[1:]:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    servers[0].serve_forever()
 
 
 if __name__ == "__main__":
